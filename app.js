@@ -324,6 +324,11 @@ function start(id) {
     renderAll();
   }, onError));
 
+  // Things said to Siri arrive here (from the shortcut's add link) and become items.
+  unsubscribers.push(onSnapshot(collection(listRef, 'voice'), snap => {
+    if (!snap.empty) processVoiceInbox(snap.docs);
+  }, () => {}));
+
   unsubscribers.push(onSnapshot(listRef, snap => {
     const d = snap.data() || {};
     state.household = {
@@ -332,7 +337,8 @@ function start(id) {
       memberInfo: d.memberInfo || {},
       inviteCode: d.inviteCode || '',
       pricesUrl: d.pricesUrl || '',
-      clubs: d.clubs || []
+      clubs: d.clubs || [],
+      voiceKey: d.voiceKey || ''   // the secret in the Siri shortcut's add link
     };
     $('#title').textContent = state.household.name;
     state.custom = d.categories || [];
@@ -988,32 +994,21 @@ function productSearch(data, query) {
   if (!searchIndex || searchIndex.data !== data) {
     // The brand ("הר ברכה") is searched too: stores often leave it out of the product name.
     const makers = data.makers || [];
-    // Search words an LLM wrote for each barcode (type, category, protein, flavor, English) – see enrich.py.
-    const tagsOf = data.tags || {};
     searchIndex = { data, rows: Object.entries(data.items || {}).map(([code, row]) => {
       const maker = typeof row[2] === 'number' ? makers[row[2]] || '' : '';
       const norm = searchNorm(row[0] + (maker ? ' ' + maker : ''));
-      const tagNorm = searchNorm(tagsOf[code] || '');
-      return { code, norm, tokens: norm.split(' '), maker, tagNorm, tagTokens: tagNorm ? tagNorm.split(' ') : [] };
+      return { code, norm, tokens: norm.split(' '), maker };
     }) };
   }
   // Each word must appear in the name (an English word may match its Hebrew translation instead).
   const words = searchNorm(query).split(' ').filter(Boolean).map(wordAlts);
   if (!words.length) return [];
   const typed = words.flat().join(' ');
-  const hasIn = (tokens, norm, a) => a.length <= 3 && !/\d/.test(a) ? tokens.some(t => t === a || (t.startsWith(a) && !/^פרוז|^פרות|^פרוס|^פרוב/.test(t)) || t.replace(/^[והבלמכש]/, '') === a) : norm.includes(a);
-  const inName = (r, alts) => alts.some(a => hasIn(r.tokens, r.norm, a));
-  // "טבעי" (plain) also matches a product with no flavor in its name or tags – the tags don't always say it.
-  const FLAVORS = /שוקו|שוקולד|בטעם|וניל|תות|בננה|קפה|קקאו|מוקה|קרמל|פירות|אפרסק|מנגו|לימון|דובדבן|פיסטוק|עוגיות|פקאן|בוטנים|אננס|פטל|ענבים|תפוח|קוקוס|דבש|ריבה|שכבה|קציפת|טופ|פרלין|מייפל|פסיפלורה|אוכמניות|יער|טרופי|קינמון|ג׳ינג׳ר|גינגר|(^| )עם( |$)/;
-  const plain = r => !FLAVORS.test(r.norm) && !FLAVORS.test(r.tagNorm);
-  const inTags = (r, alts) => alts.some(a => r.tagTokens.includes(a)) || (alts.includes('טבעי') && plain(r));
-  // Each word must be in the name or in the product's search tags.
-  const hits = searchIndex.rows.filter(r => words.every(alts => inName(r, alts) || inTags(r, alts)));
+  const has = (r, a) => a.length <= 3 && !/\d/.test(a) ? r.tokens.some(t => t === a || (t.startsWith(a) && !/^פרוז|^פרות|^פרוס|^פרוב/.test(t)) || t.replace(/^[והבלמכש]/, '') === a) : r.norm.includes(a);
+  const hits = searchIndex.rows.filter(r => words.every(alts => alts.some(a => has(r, a))));
   const stores = code => (data.items[code][1] || []).filter(v => v != null).length;
-  // A word found only in the tags counts a little, so names that say it outright still come first.
-  const tagBonus = r => words.reduce((n, alts) => n + (!inName(r, alts) && inTags(r, alts) ? 1 : 0), 0);
   return hits
-    .map(r => ({ code: r.code, name: data.items[r.code][0], maker: r.maker, stores: stores(r.code), score: searchScore(r.tokens, r.norm, words, typed) + tagBonus(r) }))
+    .map(r => ({ code: r.code, name: data.items[r.code][0], maker: r.maker, stores: stores(r.code), score: searchScore(r.tokens, r.norm, words, typed) }))
     // Best match first; among equally good matches, the one sold in more of your stores, then the shorter name.
     .sort((a, b) => (b.score - a.score) || (b.stores - a.stores) || (a.name.length - b.name.length));
 }
@@ -2234,6 +2229,182 @@ document.addEventListener('click', e => {
   window.scrollTo({ top: 0 });
 });
 
+
+// ---------------------------------------------------------------------------
+// Adding by voice: the 🎙️ button in the app, and "Hey Siri, Groceries" (a Shortcut that posts to Firestore)
+// ---------------------------------------------------------------------------
+
+function randomKey() {
+  const a = new Uint8Array(18);
+  crypto.getRandomValues(a);
+  return [...a].map(b => 'abcdefghijkmnpqrstuvwxyz23456789'[b % 32]).join('');
+}
+/** Where the Siri shortcut sends what you said (Firestore's REST address for this household's voice inbox). */
+function voiceUrl() {
+  return `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/(default)/documents/lists/${householdId}/voice?key=${firebaseConfig.apiKey}`;
+}
+
+/** "milk, bread and eggs" / "חלב, לחם וביצים" / "חלב לחם ביצים" → ["milk", "bread", "eggs"]. */
+function splitSpoken(text) {
+  let parts = String(text || '').replace(/[.!?]+$/, '')
+    .split(/\s*(?:,|،|\n|;|\band\b|\bthen\b|\balso\b| וגם | ואז )\s*/i).map(trim).filter(Boolean);
+  const isKnown = t => !!state.known[keyFor(t)] || state.items.some(i => keyFor(i.name) === keyFor(t));
+  // Hebrew "and" is a ו glued to the next word: "לחם וביצים" → "לחם", "ביצים" (when that makes known items).
+  parts = parts.flatMap(p => {
+    if (isKnown(p)) return [p];
+    const m = p.match(/^(.+?) ו(\S.*)$/);
+    if (m && (isKnown(m[1]) || isKnown(m[2]))) return [m[1], m[2]];
+    return [p];
+  });
+  // No commas ("חלב לחם ביצים"): split into things you've bought before, if every word belongs to one.
+  return parts.flatMap(p => {
+    if (isKnown(p)) return [p];
+    const words = p.split(/\s+/);
+    if (words.length < 2) return [p];
+    const out = [];
+    for (let i = 0; i < words.length;) {
+      let j = words.length;
+      for (; j > i; j--) if (isKnown(words.slice(i, j).join(' '))) break;
+      if (j === i) return [p]; // a word that isn't a known item: keep the phrase as one item
+      out.push(words.slice(i, j).join(' '));
+      i = j;
+    }
+    return out;
+  }).map(t => t.replace(/^(?:buy|add|קנה|תקנה|תוסיף|להוסיף|לקנות)\s+/i, '')).filter(Boolean);
+}
+
+/** Adds what was said. Returns the names added (things already on the list are skipped). */
+function addSpoken(text) {
+  const added = [];
+  for (const raw of splitSpoken(text)) {
+    const known = state.known[keyFor(raw)];
+    const name = known?.name || raw;
+    if (isOnList(name)) continue;
+    const cat = knownCategory(name) || state.newCategory;
+    const item = addItem(name, cat);
+    if (item) added.push(name);
+  }
+  return added;
+}
+
+const voiceSeen = new Set();
+/** Items said to Siri: each request is removed from the inbox first, so two open phones don't both add it. */
+async function processVoiceInbox(docs) {
+  if (!state.ready || !state.knownLoaded) { setTimeout(() => processVoiceInbox(docs), 1200); return; }
+  const added = [];
+  for (const d of docs) {
+    if (voiceSeen.has(d.id)) continue;
+    voiceSeen.add(d.id);
+    const text = String(d.data()?.text || '').slice(0, 300);
+    try { await deleteDoc(doc(listRef, 'voice', d.id)); } catch { continue; }
+    added.push(...addSpoken(text));
+  }
+  if (added.length) { showNotice(`🎙️ Added from Siri: ${added.join(', ')}`); setTimeout(hideNotice, 3500); }
+}
+
+/** The 🎙️ button: listen, show what was heard, add it. Falls back to the keyboard's dictation mic. */
+function openListening() {
+  const Rec = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!Rec) return dictateWithKeyboard();
+  let lang = (() => { try { return localStorage.getItem('voiceLang') || 'he-IL'; } catch { return 'he-IL'; } })();
+  let rec = null, heard = '', final = '', state2 = 'listening';
+  const btn = $('#micBtn');
+  const start = () => {
+    try { rec?.abort(); } catch {}
+    rec = new Rec();
+    rec.lang = lang; rec.interimResults = true; rec.continuous = false; rec.maxAlternatives = 1;
+    rec.onresult = e => {
+      heard = [...e.results].map(r => r[0].transcript).join(' ');
+      if ([...e.results].every(r => r.isFinal)) final = heard;
+      sheet.refresh();
+    };
+    rec.onerror = e => { state2 = e.error === 'no-speech' ? 'nothing' : e.error === 'not-allowed' || e.error === 'service-not-allowed' ? 'blocked' : 'error'; sheet.refresh(); };
+    rec.onend = () => {
+      btn.classList.remove('listening');
+      const text = trim(final || heard);
+      if (state2 === 'listening' && text) {
+        const added = addSpoken(text);
+        sheet.close();
+        showNotice(added.length ? `Added: ${added.join(', ')}` : `${text} is already on the list.`);
+        setTimeout(hideNotice, 2600);
+      } else if (state2 === 'listening') { state2 = 'nothing'; sheet.refresh(); }
+    };
+    state2 = 'listening'; heard = ''; final = '';
+    btn.classList.add('listening');
+    try { rec.start(); } catch { state2 = 'error'; }
+  };
+  const sheet = openSheet({
+    title: 'Say what to add',
+    left: { label: 'Cancel', action: s => { try { rec?.abort(); } catch {} btn.classList.remove('listening'); s.close(); } },
+    render(body, sh) {
+      const msg = { listening: heard ? '' : 'Listening… say for example “חלב” or “milk and bread”',
+        nothing: 'Didn\'t catch that. Tap the mic to try again.',
+        blocked: 'The microphone isn\'t allowed. Allow it in iPhone Settings → Safari (or this app) → Microphone, or use the keyboard\'s mic.',
+        error: 'Voice isn\'t available right now. Use the keyboard\'s mic instead.' }[state2];
+      body.innerHTML = `
+        <div class="listen-card">
+          <button class="big-mic" id="lMic" aria-label="Listen again">🎙️</button>
+          <div class="heard">${esc(heard)}</div>
+          <div class="footnote" style="text-align:center">${esc(msg)}</div>
+          <div class="lang-toggle">
+            <button class="chip amt ${lang === 'he-IL' ? 'on' : ''}" data-lang="he-IL">עברית</button>
+            <button class="chip amt ${lang === 'en-US' ? 'on' : ''}" data-lang="en-US">English</button>
+          </div>
+        </div>
+        <div class="form" style="margin-top:14px"><button class="action" id="lKeys"><span class="ico">⌨️</span>Type or use the keyboard's mic</button></div>`;
+      $('#lMic', body).onclick = start;
+      body.querySelectorAll('[data-lang]').forEach(b => b.onclick = () => {
+        lang = b.dataset.lang; try { localStorage.setItem('voiceLang', lang); } catch {}
+        start(); sh.refresh();
+      });
+      $('#lKeys', body).onclick = () => { try { rec?.abort(); } catch {} btn.classList.remove('listening'); sh.close(); dictateWithKeyboard(); };
+    }
+  });
+  start();
+}
+
+/** No voice in this browser: open the add row in the newest category, so the keyboard's 🎙️ can be used. */
+function dictateWithKeyboard() {
+  state.storeFilter = '';
+  saveStoreFilter('');
+  startAdding(state.newCategory || categories()[0]);
+}
+
+/** Step by step: making "Hey Siri, Groceries" in Apple's Shortcuts app. */
+function openSiriSetup() {
+  const h = state.household || {};
+  openSheet({
+    title: 'Hey Siri, Groceries',
+    full: true,
+    left: { label: 'Close' },
+    render(body) {
+      body.innerHTML = `
+        <div class="hint">One-time setup in the Shortcuts app (about 3 minutes). Keep this screen open – you'll copy two things from it.</div>
+        <div class="form">
+          <div class="copy-field"><span class="k">1. Add link</span><code id="sUrl">${esc(voiceUrl())}</code><button data-copy="sUrl">Copy</button></div>
+          <div class="copy-field"><span class="k">2. Key</span><code id="sKey">${esc(h.voiceKey || '')}</code><button data-copy="sKey">Copy</button></div>
+        </div>
+        <div class="group-title">In the Shortcuts app</div>
+        <ol class="steps">
+          <li>Open <b>Shortcuts</b> → tap <b>＋</b>. Name it <b>Groceries</b> (that's what you'll say to Siri).</li>
+          <li>Add the action <b>Dictate Text</b>. Tap its arrow: set <b>Language</b> to Hebrew (or English) and <b>Stop Listening</b> to After Pause.</li>
+          <li>Add the action <b>Get Contents of URL</b>. In the URL box, paste the <b>Add link</b> (1).</li>
+          <li>Tap its arrow: set <b>Method</b> to <b>POST</b>.</li>
+          <li><b>Headers</b> → Add new header: <b>Referer</b> = <code>https://irisy1190.github.io/</code></li>
+          <li><b>Request Body</b> → JSON. Add new field → <b>Dictionary</b>, named <b>fields</b>. Inside it:
+            <br>• add a <b>Dictionary</b> named <b>text</b>, and inside it a <b>Text</b> named <b>stringValue</b> whose value is the magic variable <b>Dictated Text</b>;
+            <br>• add a <b>Dictionary</b> named <b>key</b>, and inside it a <b>Text</b> named <b>stringValue</b> whose value is the <b>Key</b> (2).</li>
+          <li>Optional: add <b>Show Notification</b> with the text “Added: Dictated Text”.</li>
+          <li>Tap <b>Done</b>. Say <b>“Hey Siri, Groceries”</b>, then <b>“חלב”</b>. It's on the list – on both phones.</li>
+        </ol>
+        <div class="footnote">Say several at once: “milk, bread and eggs” or “חלב, לחם וביצים”. Things you've bought before go to their usual category. You can also put the shortcut on the Action button, on Back Tap (Settings → Accessibility → Touch → Back Tap), or on the home screen.</div>`;
+      body.querySelectorAll('[data-copy]').forEach(b => b.onclick = async () => {
+        try { await navigator.clipboard.writeText($('#' + b.dataset.copy, body).textContent); b.textContent = 'Copied'; setTimeout(() => { b.textContent = 'Copy'; }, 1500); } catch {}
+      });
+    }
+  });
+}
+
 // ---------- Drag to reorder: the ≡ handle, or a long press on the item ----------
 
 let drag = null;
@@ -2665,6 +2836,7 @@ $('#histBtn').addEventListener('click', openHistory);
 $('#menuBtn').addEventListener('click', openMenu);
 $('#priceBtn').addEventListener('click', openPriceCheck);
 $('#searchBtn').addEventListener('click', openProductSearch);
+$('#micBtn').addEventListener('click', () => openListening());
 
 // ---------------------------------------------------------------------------
 // Sheets
@@ -3647,6 +3819,19 @@ function openHouseholdSettings() {
         </div>
         <div class="footnote">Tick the stores whose club you (or someone in your home) belong to. Their club deals then count when the app picks the best price.</div>` : ''}
 
+        <div class="group-title">Siri & Shortcuts</div>
+        <div class="form">
+          ${h.voiceKey ? `
+          <div class="copy-field"><span class="k">Add link</span><code id="vUrl">${esc(voiceUrl())}</code><button data-copy="vUrl">Copy</button></div>
+          <div class="copy-field"><span class="k">Key</span><code id="vKey">${esc(h.voiceKey)}</code><button data-copy="vKey">Copy</button></div>
+          <button class="action" id="vHow"><span class="ico">📖</span>How to set up "Hey Siri, Groceries"</button>
+          <button class="action" id="vNew"><span class="ico">🔄</span>Replace the key (stops the old shortcut)</button>`
+          : `<button class="action" id="vNew"><span class="ico">🎙️</span>Turn on adding with Siri</button>`}
+        </div>
+        <div class="footnote">${h.voiceKey
+          ? 'Anyone with this link and key can only add items to your list – not see or change it. Things said to Siri show up as items the next time the app is open.'
+          : 'Say "Hey Siri, Groceries", then "milk" – and it\'s on the list. Turning this on creates a private add link for this household.'}</div>
+
         <div class="group-title">Account</div>
         <div class="form">
           <div class="hist-row"><div class="main"><div>${esc(displayName())}</div><div class="sub">${esc(state.user?.email || '')}</div></div></div>
@@ -3664,6 +3849,19 @@ function openHouseholdSettings() {
         sheet.refresh();
         await updateDoc(listRef, { clubs: on ? arrayUnion(label) : arrayRemove(label) });
       });
+      body.querySelectorAll('[data-copy]').forEach(b => b.onclick = async () => {
+        try { await navigator.clipboard.writeText($('#' + b.dataset.copy, body).textContent); b.textContent = 'Copied'; setTimeout(() => { b.textContent = 'Copy'; }, 1500); } catch {}
+      });
+      $('#vNew', body).onclick = async () => {
+        if (h.voiceKey && !confirm('Replace the key? The current Siri shortcut stops working until you paste the new key into it.')) return;
+        const key = randomKey();
+        state.household = { ...state.household, voiceKey: key };
+        sheet.refresh();
+        await updateDoc(listRef, { voiceKey: key });
+        if (!h.voiceKey) openSiriSetup();
+      };
+      const how = $('#vHow', body);
+      if (how) how.onclick = () => openSiriSetup();
       $('#hhSave', body).onclick = () => {
         const name = trim($('#hhName', body).value);
         if (name) updateDoc(listRef, { name });

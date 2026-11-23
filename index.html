@@ -540,6 +540,24 @@
   .stepper b { font-size: 28px; min-width: 50px; text-align: center; font-variant-numeric: tabular-nums; }
   .plan-tag { font-size: 11px; font-weight: 700; color: var(--muted); border: 1px solid var(--line); padding: 1px 6px; border-radius: 7px; margin-left: 4px; vertical-align: 2px; }
   .footnote.est { font-size: 14px; color: var(--text); margin-top: 10px; }
+
+  /* ---------- Voice: the mic button and Siri ---------- */
+  #micBtn.listening { background: #E5484D; color: #fff; animation: micPulse 1.2s ease-in-out infinite; }
+  @keyframes micPulse { 50% { box-shadow: 0 0 0 8px rgba(229,72,77,0.18); } }
+  @media (prefers-reduced-motion: reduce) { #micBtn.listening { animation: none; } }
+  .listen-card { text-align: center; padding: 18px 10px 6px; }
+  .listen-card .big-mic { width: 84px; height: 84px; border-radius: 42px; margin: 0 auto 12px; display: grid; place-items: center;
+    background: #E5484D; color: #fff; font-size: 34px; animation: micPulse 1.2s ease-in-out infinite; }
+  .listen-card .heard { font-size: 22px; font-weight: 600; min-height: 30px; unicode-bidi: plaintext; }
+  .lang-toggle { display: flex; justify-content: center; gap: 6px; margin-top: 12px; }
+  .copy-field { display: flex; gap: 8px; align-items: center; padding: 10px 12px; border-bottom: 0.5px solid var(--line); }
+  .copy-field:last-child { border-bottom: 0; }
+  .copy-field .k { font-size: 12px; color: var(--muted); width: 74px; flex: none; }
+  .copy-field code { flex: 1; min-width: 0; font-size: 12.5px; word-break: break-all; direction: ltr; text-align: left; }
+  .copy-field button { color: var(--accent); font-weight: 600; flex: none; }
+  .steps { margin: 0; padding: 4px 14px 10px 30px; font-size: 14.5px; line-height: 1.5; }
+  .steps li { margin: 6px 0; }
+  .steps b { font-weight: 600; }
   .barcode-num { font-variant-numeric: tabular-nums; letter-spacing: 1px; font-weight: 600; }
 
   .invite .code {
@@ -561,6 +579,9 @@
         </button>
       </div>
       <div class="group">
+        <button class="icon-btn" id="micBtn" aria-label="Say what to add">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7"/></svg>
+        </button>
         <button class="icon-btn" id="searchBtn" aria-label="Find a product">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21"/></svg>
         </button>
@@ -590,7 +611,7 @@
 
   <main id="list"><div class="loading">Loading…</div></main>
 
-  <script type="module" src="app.js?v=47"></script>
+  <script type="module" src="app.js?v=48"></script>
   <script>
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
