@@ -9,4 +9,4 @@ export const firebaseConfig = {
 };
 
 // Price alerts: Firebase console → ⚙️ Project settings → Cloud Messaging → Web Push certificates → Key pair.
-export const vapidKey = "";
+export const vapidKey = "BCEZfx23wvTdGqr-khOPqLrg50mxFoPKzIUk1bijOCk037HeHljWxV_mVU7Od6ShgzivNQhpM24LoE_vun39Tn8";
