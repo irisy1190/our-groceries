@@ -309,6 +309,28 @@
     padding: 14px 16px; text-align: left; font-size: 17px; color: var(--accent);
   }
   .action.danger { color: var(--danger); }
+
+  /* Price alerts: the 🔔 row, switches, 30-day bars, watched list */
+  .watch-btn, .action.toggle { width: 100%; display: flex; align-items: center; gap: 12px; padding: 11px 14px; text-align: left; font-size: 16px; color: var(--text); }
+  .watch-btn .main, .action.toggle .main { flex: 1; min-width: 0; }
+  .watch-btn .sub, .action.toggle .sub { font-size: 13px; color: var(--muted); }
+  .watch-btn .bell { font-size: 21px; }
+  .watch-btn .bell.off { opacity: 0.4; filter: grayscale(1); }
+  .switch { flex: none; width: 50px; height: 30px; border-radius: 15px; background: rgba(120,120,128,0.32); position: relative; transition: background 0.15s; }
+  .switch::after { content: ''; position: absolute; top: 2px; left: 2px; width: 26px; height: 26px; border-radius: 13px; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,0.25); transition: left 0.15s; }
+  .switch.on { background: var(--accent); }
+  .switch.on::after { left: 22px; }
+  .action.toggle:disabled { opacity: 0.6; }
+  .hist-bars { margin-top: 10px; padding: 10px 14px 12px; }
+  .hb-head { display: flex; justify-content: space-between; font-size: 13px; color: var(--muted); }
+  .hb-head .good { color: var(--accent); font-weight: 600; }
+  .bars { display: flex; align-items: flex-end; gap: 3px; height: 44px; margin-top: 8px; }
+  .bars i { flex: 1; background: var(--soft); border-radius: 2px; min-width: 2px; }
+  .bars i.low { background: var(--accent); }
+  .watch-item { display: flex; align-items: center; gap: 10px; padding: 10px 14px; }
+  .watch-item .main { flex: 1; min-width: 0; text-align: start; font-size: 16px; color: var(--text); }
+  .watch-item .sub { font-size: 12.5px; color: var(--muted); }
+  .watch-item .remove { color: var(--danger); font-size: 14px; font-weight: 600; }
   .action .ico { width: 24px; text-align: center; }
   .preview { width: 100%; max-height: 260px; object-fit: contain; display: block; background: var(--soft); }
 
@@ -611,7 +633,7 @@
 
   <main id="list"><div class="loading">Loading…</div></main>
 
-  <script type="module" src="app.js?v=48"></script>
+  <script type="module" src="app.js?v=49"></script>
   <script>
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));

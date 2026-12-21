@@ -1,5 +1,5 @@
 // Lets the app open without internet. The list itself is kept offline by Firebase.
-const CACHE = 'groceries-v48';
+const CACHE = 'groceries-v49';
 const SHELL = [
   './',
   './index.html',
@@ -56,4 +56,35 @@ self.addEventListener('fetch', event => {
     );
   }
   // Everything else (the live database) goes straight to the network.
+});
+
+// Price alerts (sent by the morning price job through Firebase Cloud Messaging).
+self.addEventListener('push', event => {
+  let msg = {};
+  try { msg = event.data ? event.data.json() : {}; } catch { msg = { data: { body: event.data && event.data.text() } }; }
+  const d = msg.data || {};
+  const n = msg.notification || {};
+  const title = d.title || n.title || 'Groceries';
+  event.waitUntil(self.registration.showNotification(title, {
+    body: d.body || n.body || '',
+    icon: './icon-192.png',
+    badge: './icon-192.png',
+    tag: 'price-alert',
+    data: { url: d.url || './' }
+  }));
+});
+
+self.addEventListener('notificationclick', event => {
+  event.notification.close();
+  const url = new URL((event.notification.data && event.notification.data.url) || './', self.registration.scope).href;
+  event.waitUntil((async () => {
+    const wins = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    const win = wins.find(w => w.url.startsWith(self.registration.scope));
+    if (win) {
+      await win.focus();
+      win.postMessage({ type: 'open', url });
+      return;
+    }
+    await self.clients.openWindow(url);
+  })());
 });

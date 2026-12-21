@@ -1,7 +1,10 @@
 // Groceries — web version.
 // Uses exactly the same Firebase data as the iPhone app, so both stay in sync.
 
-import { firebaseConfig } from './config.js';
+import * as config from './config.js';
+const { firebaseConfig } = config;
+// The Web Push key from Firebase (Cloud Messaging → Web Push certificates), for price alerts.
+const VAPID_KEY = config.vapidKey || '';
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/11.0.2/firebase-app.js';
 import {
   getAuth, onAuthStateChanged, signOut, updateProfile,
@@ -105,6 +108,8 @@ const state = {
   knownLoaded: false,
   history: [],
   undoStack: [],     // every change you made this session, newest last
+  lookups: {},       // price alerts: { barcode: {name, count, lastDay, watch} }
+  alertPhones: {},   // price alerts: phones that get them { id: {token, uid, name} }
   storeFilter: null, // '' = All, a store's label, or '__none' (not planned); null = not read yet
   showHiddenInFilter: false,
   newCategory: FALLBACK,
@@ -294,8 +299,9 @@ function resetState() {
   Object.assign(state, {
     household: null, ready: false, items: [], custom: [], order: [], styles: {},
     known: {}, knownLoaded: false, history: [], undoStack: [],
-    itemOrder: {}
+    itemOrder: {}, lookups: {}, alertPhones: {}
   });
+  alertHistory = null; alertHistoryAt = 0;
   photoCache.clear();
 }
 
@@ -324,6 +330,27 @@ function start(id) {
     renderAll();
   }, onError));
 
+  // Price alerts: what you've looked up, and which phones get the alerts.
+  unsubscribers.push(onSnapshot(collection(listRef, 'lookups'), snap => {
+    const lookups = {};
+    snap.docs.forEach(d => { lookups[d.id] = d.data(); });
+    state.lookups = lookups;
+    refreshOpenSheet();
+  }, () => {}));
+  unsubscribers.push(onSnapshot(collection(listRef, 'alertPhones'), snap => {
+    const phones = {};
+    snap.docs.forEach(d => { phones[d.id] = d.data(); });
+    state.alertPhones = phones;
+    refreshOpenSheet();
+  }, () => {}));
+  setTimeout(refreshPhoneToken, 5000);
+  // Opened from a price alert: show that product's prices.
+  const fromAlert = new URLSearchParams(location.search).get('prices');
+  if (fromAlert) {
+    history.replaceState(null, '', location.pathname);
+    setTimeout(() => openFromNotification('?prices=' + encodeURIComponent(fromAlert)), 400);
+  }
+
   // Things said to Siri arrive here (from the shortcut's add link) and become items.
   unsubscribers.push(onSnapshot(collection(listRef, 'voice'), snap => {
     if (!snap.empty) processVoiceInbox(snap.docs);
@@ -338,7 +365,8 @@ function start(id) {
       inviteCode: d.inviteCode || '',
       pricesUrl: d.pricesUrl || '',
       clubs: d.clubs || [],
-      voiceKey: d.voiceKey || ''   // the secret in the Siri shortcut's add link
+      voiceKey: d.voiceKey || '',  // the secret in the Siri shortcut's add link
+      alerts: d.alerts || null     // price alerts: {after, sales, drops}
     };
     $('#title').textContent = state.household.name;
     state.custom = d.categories || [];
@@ -878,7 +906,7 @@ function openPriceSheet(code, { fromSearch = false, onAdded = null } = {}) {
           ${photo ? `<img class="prod-img big" src="${esc(photo)}" alt="">` : ''}
           <div class="main">
           <div style="font-weight:600;font-size:18px">${esc(name || 'Unknown product')}</div>
-          <div class="sub">Barcode ${esc(code)}</div></div></div></div>`;
+          <div class="sub">Barcode ${esc(code)}</div></div></div></div>${watchRowHTML(code)}${historyBarsHTML(code)}`;
       let main;
       if (result === undefined) main = `<div class="loading" style="padding:30px">Looking up prices…</div>`;
       else if (result === null) main = `<div class="empty" style="padding:24px 10px"><div class="big">🔍</div>
@@ -904,10 +932,14 @@ function openPriceSheet(code, { fromSearch = false, onAdded = null } = {}) {
         });
       };
       $('#pcOnline', body).onclick = () => openCompare({ name: name || code, barcode: code, category: state.newCategory });
+      bindWatchRow(body, code, name, () => s.refresh());
     }
   });
+  sheet.live = true;
+  loadAlertHistory().then(() => sheet.refresh());
   priceLookup(code).then(async r => {
     result = r;
+    countLookup(code, r?.name || fallbackName);
     if (!r && !fallbackName) fallbackName = (await lookupBarcode(code))?.name || '';
     sheet.refresh();
   });
@@ -2972,11 +3004,13 @@ function openItemPrices(item) {
           html = `${storeRows(list)}${totals(list)}${notSold.length ? `<div class="footnote">Not sold at ${esc(notSold.join(', '))}.</div>` : ''}`;
         }
       }
+      const watch = it.barcode && !it.options?.length && !it.weighed ? `${watchRowHTML(it.barcode)}${historyBarsHTML(it.barcode)}` : '';
       body.innerHTML = html
-        ? `<div class="hint">Tap a store to buy it there – the note on the item changes.</div>${html}<div class="footnote">${esc(pricesAge())}</div>`
+        ? `${watch}<div class="hint">Tap a store to buy it there – the note on the item changes.</div>${html}<div class="footnote">${esc(pricesAge())}</div>`
         : `<div class="empty" style="padding:26px 10px"><div class="big">🔍</div><h3>No prices for this item</h3>${it.barcode || it.options?.length || it.weighed
             ? 'It isn\'t in your stores\' price files today.'
             : 'It has no barcode yet. Scan it in ⋯ → Edit, or add it from 🔍 search, and its prices will show here.'}</div>`;
+      if (watch) bindWatchRow(body, it.barcode, it.name, () => sheet.refresh());
       body.querySelectorAll('[data-store]').forEach(b => b.onclick = () => {
         const line = linesByStore.get(b.dataset.store);
         if (!line || b.dataset.store === planned) return;
@@ -2989,6 +3023,10 @@ function openItemPrices(item) {
   sheet.live = true;
   // Always use the newest price file: re-check it if what's on the phone is more than 20 minutes old.
   loadPrices({ maxAge: 20 * 60 * 1000 }).then(() => sheet.refresh());
+  if (item.barcode && !item.options?.length && !item.weighed) {
+    countLookup(item.barcode, item.name);
+    loadAlertHistory().then(() => sheet.refresh());
+  }
 }
 
 /** Replaces the item's "Store · price" line (or adds one at the top), keeping the rest of the note. */
@@ -3766,6 +3804,259 @@ function inviteMessage() {
   return `Join our grocery list 🛒\n\n1. Open ${link} in Safari\n2. Create an account\n3. Tap "Join household" and enter the code: ${formatCode(state.household?.inviteCode)}`;
 }
 
+// ---------------------------------------------------------------------------
+// Price alerts: products you keep looking up are watched; the morning price job sends a
+// notification about their sales and price drops (see prices/alerts.py in groceries-prices).
+//   lists/{id}/lookups/{barcode}   {name, count, lastDay, watch}  – watch: true = on, false = removed
+//   lists/{id}/alertPhones/{id}    {token, uid, name}            – phones that get the alerts
+//   lists/{id}/alertState/main     {history: {barcode: {store: {day: price}}}} – written by the job
+//   list doc: alerts {after, sales, drops}
+// ---------------------------------------------------------------------------
+
+const ALERT_DEFAULTS = { after: 3, sales: true, drops: true };
+const MESSAGING_URL = 'https://www.gstatic.com/firebasejs/11.0.2/firebase-messaging.js';
+let alertHistory = null;          // from alertState/main, loaded when a price sheet opens
+let alertHistoryAt = 0;
+
+const localDay = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const alertSettings = () => ({ ...ALERT_DEFAULTS, ...(state.household?.alerts || {}) });
+
+/** Barcodes of things on the list right now (and their "any of these" options). */
+function listCodes() {
+  const codes = new Set();
+  for (const it of state.items) {
+    if (it.isChecked) continue;
+    if (it.barcode) codes.add(it.barcode);
+    (it.options || []).forEach(o => o.code && codes.add(o.code));
+  }
+  return codes;
+}
+
+/** 'auto' (looked up enough), 'on' (turned on by hand), 'list' (on the list), 'removed', or '' (not watched). */
+function watchStatus(code) {
+  const l = state.lookups?.[code];
+  if (l?.watch === false) return 'removed';
+  if (l?.watch === true) return 'on';
+  if ((l?.count || 0) >= alertSettings().after) return 'auto';
+  if (listCodes().has(code)) return 'list';
+  return '';
+}
+const isWatched = code => ['auto', 'on', 'list'].includes(watchStatus(code));
+
+/** Opening a product from search, scanning it or "Show all prices" counts once a day. */
+function countLookup(code, name) {
+  if (!code || !listRef) return;
+  const today = localDay();
+  const cur = state.lookups[code];
+  if (cur?.lastDay === today) return;
+  state.lookups[code] = { ...(cur || {}), name: name || cur?.name || '', count: (cur?.count || 0) + 1, lastDay: today };
+  setDoc(doc(listRef, 'lookups', code), { ...(name ? { name } : {}), count: increment(1), lastDay: today, updated: Timestamp.now() }, { merge: true })
+    .catch(() => {});
+}
+
+function setWatch(code, name, on) {
+  state.lookups[code] = { ...(state.lookups[code] || {}), name: name || state.lookups[code]?.name || '', watch: on };
+  setDoc(doc(listRef, 'lookups', code), { ...(name ? { name } : {}), watch: on, updated: Timestamp.now() }, { merge: true }).catch(() => {});
+}
+
+/** Whose phones get the alerts, e.g. "Iris's phone". */
+function alertPhonesLabel() {
+  const names = [...new Set(Object.values(state.alertPhones || {}).map(p => p.name).filter(Boolean))];
+  if (!names.length) return 'no phone gets alerts yet';
+  return `alerts go to ${names.map(n => `${n}'s phone`).join(' and ')}`;
+}
+
+/** The 🔔 row at the top of a product's prices. */
+function watchRowHTML(code) {
+  const status = watchStatus(code);
+  const n = state.lookups?.[code]?.count || 0;
+  const times = `Looked up ${n} time${n === 1 ? '' : 's'}`;
+  const on = isWatched(code);
+  const sub = {
+    auto: `${times} · ${alertPhonesLabel()}`,
+    on: `Turned on by you · ${alertPhonesLabel()}`,
+    list: `On your list · ${alertPhonesLabel()}`,
+    removed: 'Stopped – won\'t be watched automatically',
+    '': `${times} · watched automatically at ${alertSettings().after}`
+  }[status];
+  return `<div class="form watch-row" style="margin-top:10px">
+    <button class="watch-btn" id="watchBtn" aria-pressed="${on}">
+      <span class="bell ${on ? '' : 'off'}">🔔</span>
+      <div class="main"><div>${on ? 'Watching for deals' : 'Watch for deals'}</div><div class="sub">${esc(sub)}</div></div>
+      <span class="switch ${on ? 'on' : ''}"></span>
+    </button></div>`;
+}
+
+function bindWatchRow(body, code, name, refresh) {
+  const btn = $('#watchBtn', body);
+  if (btn) btn.onclick = () => {
+    setWatch(code, name, !isWatched(code));
+    if (navigator.vibrate) navigator.vibrate(8);
+    refresh();
+  };
+}
+
+/** Lowest price per day over the last 30 days (the job keeps it for watched products). */
+function historyBarsHTML(code) {
+  const per = alertHistory?.[code];
+  if (!per) return '';
+  const byDay = new Map();
+  for (const days of Object.values(per)) {
+    for (const [day, p] of Object.entries(days || {})) {
+      if (typeof p === 'number' && (!byDay.has(day) || p < byDay.get(day))) byDay.set(day, p);
+    }
+  }
+  const days = [...byDay.keys()].sort().slice(-30);
+  if (days.length < 2) return '';
+  const vals = days.map(d => byDay.get(d));
+  const max = Math.max(...vals), min = Math.min(...vals);
+  const last = vals.at(-1);
+  const note = last <= min + 0.005 ? 'today is the lowest' : `lowest ${money(min)}`;
+  return `<div class="form hist-bars"><div class="hb-head"><span>Lowest price, last ${days.length} days</span><span class="${last <= min + 0.005 ? 'good' : ''}">${note}</span></div>
+    <div class="bars">${vals.map((v, i) => `<i class="${v <= min + 0.005 ? 'low' : ''}" style="height:${Math.max(8, Math.round(v / max * 100))}%" title="${esc(days[i])}: ${money(v)}"></i>`).join('')}</div></div>`;
+}
+
+async function loadAlertHistory() {
+  if (!listRef || Date.now() - alertHistoryAt < 10 * 60 * 1000) return;
+  alertHistoryAt = Date.now();
+  try { alertHistory = (await getDoc(doc(listRef, 'alertState', 'main'))).data()?.history || null; } catch {}
+}
+
+// ---------- This phone: notifications ----------
+
+const phoneKey = () => `alertPhone:${householdId}`;
+const thisPhoneId = () => { try { return localStorage.getItem(phoneKey()) || ''; } catch { return ''; } };
+const thisPhoneOn = () => !!thisPhoneId() && !!state.alertPhones?.[thisPhoneId()];
+
+/** Why notifications can't work here, or '' if they can. */
+function pushProblem() {
+  const ios = /iPhone|iPad|iPod/.test(navigator.userAgent);
+  const installed = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+  if (ios && !installed) return 'On iPhone, notifications work only in the app on your Home Screen. In Safari tap Share → Add to Home Screen, open Groceries from there, and turn this on again.';
+  if (!('Notification' in window) || !('serviceWorker' in navigator) || !('PushManager' in window)) return 'This browser can\'t show notifications.';
+  if (!VAPID_KEY) return 'Notifications aren\'t set up yet: the Web Push key is missing in config.js.';
+  return '';
+}
+
+async function phoneToken() {
+  const { getMessaging, getToken } = await import(MESSAGING_URL);
+  const registration = await navigator.serviceWorker.ready;
+  return getToken(getMessaging(app), { vapidKey: VAPID_KEY, serviceWorkerRegistration: registration });
+}
+
+async function turnPhoneAlerts(on) {
+  if (!on) {
+    const id = thisPhoneId();
+    if (id) await deleteDoc(doc(listRef, 'alertPhones', id)).catch(() => {});
+    try { localStorage.removeItem(phoneKey()); } catch {}
+    return '';
+  }
+  const problem = pushProblem();
+  if (problem) return problem;
+  const permission = await Notification.requestPermission();
+  if (permission !== 'granted') return 'Notifications are blocked for Groceries. Turn them on in Settings → Notifications → Groceries, then try again.';
+  let token;
+  try { token = await phoneToken(); } catch (err) { return `Couldn't turn on notifications: ${err.message || err}`; }
+  if (!token) return 'Couldn\'t turn on notifications – try again.';
+  let id = thisPhoneId();
+  if (!id) { id = randomKey(); try { localStorage.setItem(phoneKey(), id); } catch {} }
+  await setDoc(doc(listRef, 'alertPhones', id), { token, uid: state.user?.uid || '', name: displayName(), updated: Timestamp.now() });
+  return '';
+}
+
+/** Tokens change now and then: refresh this phone's once per app start. */
+async function refreshPhoneToken() {
+  const id = thisPhoneId();
+  if (!id || !state.alertPhones?.[id] || pushProblem() || Notification.permission !== 'granted') return;
+  try {
+    const token = await phoneToken();
+    if (token && token !== state.alertPhones[id].token) {
+      await setDoc(doc(listRef, 'alertPhones', id), { token, updated: Timestamp.now() }, { merge: true });
+    }
+  } catch {}
+}
+
+/** Notification taps: "?prices=CODE" when the app opens, or a message from the service worker when it's already open. */
+function openFromNotification(url) {
+  let code = '';
+  try { code = new URL(url, location.href).searchParams.get('prices') || ''; } catch {}
+  if (code && /^[\w-]{3,40}$/.test(code)) openPriceSheet(code);
+}
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.addEventListener('message', e => {
+    if (e.data?.type === 'open' && listRef) openFromNotification(e.data.url);
+  });
+}
+
+// ---------- Settings: ⋯ → Household → Price alerts ----------
+
+function openPriceAlerts() {
+  let message = '';
+  let busy = false;
+  const sheet = openSheet({
+    title: 'Price alerts',
+    left: { label: 'Back' },
+    render(body, s) {
+      const st = alertSettings();
+      const codes = new Set([...Object.keys(state.lookups || {}), ...listCodes()]);
+      const watched = [...codes].filter(isWatched).map(code => {
+        const l = state.lookups?.[code] || {};
+        const name = l.name || resultFromData(pricesData, code)?.name || findKnownByBarcode(code)?.name || code;
+        return { code, name, status: watchStatus(code), count: l.count || 0 };
+      }).sort((a, b) => (b.status === 'on') - (a.status === 'on') || b.count - a.count || a.name.localeCompare(b.name));
+      const on = thisPhoneOn();
+      body.innerHTML = `
+        <div class="group-title">This phone</div>
+        <div class="form"><button class="action toggle" id="paPhone" ${busy ? 'disabled' : ''}>
+          <div class="main"><div>Send me price alerts</div><div class="sub">${busy ? 'Asking iPhone…' : 'iPhone asks once to allow notifications'}</div></div>
+          <span class="switch ${on ? 'on' : ''}"></span></button></div>
+        <div class="footnote" id="paMsg">${esc(message || `Each phone turns this on for itself. Right now: ${alertPhonesLabel().replace(/^alerts go to /, '')}.`)}</div>
+
+        <div class="group-title">When to alert</div>
+        <div class="form">
+          <div class="line"><span>Watch after</span>
+            <select id="paAfter">${[2, 3, 4, 5].map(n => `<option value="${n}" ${n === st.after ? 'selected' : ''}>${n} lookups</option>`).join('')}</select></div>
+          <button class="action toggle" id="paSales"><div class="main"><div>Sales</div><div class="sub">2 for…, 1+1, % off – cheaper than the shelf price</div></div><span class="switch ${st.sales ? 'on' : ''}"></span></button>
+          <button class="action toggle" id="paDrops"><div class="main"><div>Price drops</div><div class="sub">At least 5% below the lowest price of the last 30 days</div></div><span class="switch ${st.drops ? 'on' : ''}"></span></button>
+        </div>
+        <div class="footnote">Checked every morning after the stores' prices arrive (about 10:30). At most one notification a day, and never the same sale twice.</div>
+
+        <div class="group-title">Watched products · ${watched.length}</div>
+        <div class="form">${watched.length ? watched.map(w => `
+          <div class="watch-item"><button class="main" data-open="${esc(w.code)}"><bdi>${esc(w.name)}</bdi>
+            <div class="sub">${w.status === 'on' ? '🔔 turned on by you' : w.status === 'list' ? 'on your list' : `looked up ${w.count}×`}</div></button>
+            <button class="remove" data-remove="${esc(w.code)}">Remove</button></div>`).join('')
+          : '<div class="hist-row sub">Nothing yet. Products you open from 🔍 search or scan 3 times show up here – or tap 🔔 on a product\'s prices.</div>'}</div>
+        <div class="footnote">Lookups from everyone in the household count. Removing a product stops it from being watched again automatically – turn it back on from its prices.</div>`;
+
+      $('#paPhone', body).onclick = async () => {
+        if (busy) return;
+        busy = true; message = ''; s.refresh();
+        const problem = await turnPhoneAlerts(!on);
+        busy = false;
+        message = problem || (!on ? 'Done – this phone will get price alerts.' : 'This phone won\'t get price alerts any more.');
+        s.refresh();
+      };
+      const save = alerts => {
+        state.household = { ...state.household, alerts };
+        s.refresh();
+        updateDoc(listRef, { alerts }).catch(() => {});
+      };
+      $('#paAfter', body).onchange = e => save({ ...st, after: +e.target.value });
+      $('#paSales', body).onclick = () => save({ ...st, sales: !st.sales });
+      $('#paDrops', body).onclick = () => save({ ...st, drops: !st.drops });
+      body.querySelectorAll('[data-remove]').forEach(b => b.onclick = () => {
+        const code = b.dataset.remove;
+        setWatch(code, watched.find(w => w.code === code)?.name, false);
+        s.refresh();
+      });
+      body.querySelectorAll('[data-open]').forEach(b => b.onclick = () => openPriceSheet(b.dataset.open));
+    }
+  });
+  sheet.live = true;
+  if (!pricesData) loadPrices().then(() => sheet.refresh());
+}
+
 function openHouseholdSettings() {
   let pricesMessage = '';
   const sheet = openSheet({
@@ -3819,6 +4110,10 @@ function openHouseholdSettings() {
         </div>
         <div class="footnote">Tick the stores whose club you (or someone in your home) belong to. Their club deals then count when the app picks the best price.</div>` : ''}
 
+        <div class="group-title">Price alerts</div>
+        <div class="form"><button class="action" id="hhAlerts"><span class="ico">🔔</span>Price alerts${thisPhoneOn() ? ' <span class="sub" style="margin-left:auto">On for this phone</span>' : ''}</button></div>
+        <div class="footnote">A notification when something you keep looking up goes on sale or gets cheaper.</div>
+
         <div class="group-title">Siri & Shortcuts</div>
         <div class="form">
           ${h.voiceKey ? `
@@ -3860,6 +4155,7 @@ function openHouseholdSettings() {
         await updateDoc(listRef, { voiceKey: key });
         if (!h.voiceKey) openSiriSetup();
       };
+      $('#hhAlerts', body).onclick = () => openPriceAlerts();
       const how = $('#vHow', body);
       if (how) how.onclick = () => openSiriSetup();
       $('#hhSave', body).onclick = () => {

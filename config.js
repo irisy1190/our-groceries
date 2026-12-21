@@ -7,3 +7,6 @@ export const firebaseConfig = {
   messagingSenderId: "1047538270901",
   appId: "1:1047538270901:web:cf1c308338c89a26e834fc",
 };
+
+// Price alerts: Firebase console → ⚙️ Project settings → Cloud Messaging → Web Push certificates → Key pair.
+export const vapidKey = "";
