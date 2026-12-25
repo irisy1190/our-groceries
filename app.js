@@ -108,7 +108,7 @@ const state = {
   knownLoaded: false,
   history: [],
   undoStack: [],     // every change you made this session, newest last
-  lookups: {},       // price alerts: { barcode: {name, count, lastDay, watch} }
+  lookups: {},       // price alerts: { barcode: {name, count, lastAt, watch, saved} }
   alertPhones: {},   // price alerts: phones that get them { id: {token, uid, name} }
   storeFilter: null, // '' = All, a store's label, or '__none' (not planned); null = not read yet
   showHiddenInFilter: false,
@@ -335,6 +335,7 @@ function start(id) {
     const lookups = {};
     snap.docs.forEach(d => { lookups[d.id] = d.data(); });
     state.lookups = lookups;
+    saveReachedLookups();
     refreshOpenSheet();
   }, () => {}));
   unsubscribers.push(onSnapshot(collection(listRef, 'alertPhones'), snap => {
@@ -1022,27 +1023,84 @@ function searchScore(tokens, norm, words, typed) {
   return score;
 }
 
-function productSearch(data, query) {
+function searchRows(data) {
   if (!searchIndex || searchIndex.data !== data) {
     // The brand ("הר ברכה") is searched too: stores often leave it out of the product name.
     const makers = data.makers || [];
-    searchIndex = { data, rows: Object.entries(data.items || {}).map(([code, row]) => {
+    // Search words an LLM wrote for each barcode (type, category, protein, flavor, English) – see enrich.py.
+    const tagsOf = data.tags || {};
+    const rows = Object.entries(data.items || {}).map(([code, row]) => {
       const maker = typeof row[2] === 'number' ? makers[row[2]] || '' : '';
       const norm = searchNorm(row[0] + (maker ? ' ' + maker : ''));
-      return { code, norm, tokens: norm.split(' '), maker };
-    }) };
+      const tagNorm = searchNorm(tagsOf[code] || '');
+      return { code, norm, tokens: norm.split(' '), maker, tagNorm, tagTokens: tagNorm ? tagNorm.split(' ') : [] };
+    });
+    searchIndex = { data, rows, byCode: new Map(rows.map(r => [r.code, r])) };
   }
-  // Each word must appear in the name (an English word may match its Hebrew translation instead).
+  return searchIndex;
+}
+
+const hasIn = (tokens, norm, a) => a.length <= 3 && !/\d/.test(a)
+  ? tokens.some(t => t === a || (t.startsWith(a) && !/^פרוז|^פרות|^פרוס|^פרוב/.test(t)) || t.replace(/^[והבלמכש]/, '') === a)
+  : norm.includes(a);
+// "טבעי" (plain) also matches a product with no flavor in its name or tags – the tags don't always say it.
+const PLAIN_FLAVORS = /שוקו|שוקולד|בטעם|וניל|תות|בננה|קפה|קקאו|מוקה|קרמל|פירות|אפרסק|מנגו|לימון|דובדבן|פיסטוק|עוגיות|פקאן|בוטנים|אננס|פטל|ענבים|תפוח|קוקוס|דבש|ריבה|שכבה|קציפת|טופ|פרלין|מייפל|פסיפלורה|אוכמניות|יער|טרופי|קינמון|ג׳ינג׳ר|גינגר|(^| )עם( |$)/;
+const inName = (r, alts) => alts.some(a => hasIn(r.tokens, r.norm, a));
+const inTags = (r, alts) => alts.some(a => r.tagTokens.includes(a) || (a.length > 3 && r.tagTokens.some(t => t.startsWith(a))))
+  || (alts.includes('טבעי') && !PLAIN_FLAVORS.test(r.norm) && !PLAIN_FLAVORS.test(r.tagNorm));
+
+/** Your household's own words for a product: what you searched before finding it (saved on lookups/{code}.words). */
+function aliasTokens(code) {
+  const words = state.lookups?.[code]?.words;
+  return Array.isArray(words) && words.length ? searchNorm(words.join(' ')).split(' ') : null;
+}
+const inAlias = (tokens, alts) => !!tokens && alts.some(a => tokens.some(t => t === a || (a.length > 2 && t.startsWith(a)) || t.replace(/^[והבלמכש]/, '') === a));
+
+/** Does this product's name or search words already contain everything in this phrase? */
+function productMatches(data, code, phrase) {
+  const r = searchRows(data).byCode.get(code);
+  const words = searchNorm(phrase).split(' ').filter(Boolean).map(wordAlts);
+  return !!r && words.every(alts => inName(r, alts) || inTags(r, alts));
+}
+
+/**
+ * Products for a search. Each word must be in the name, the search tags, or your own words for it.
+ * When that finds only a few, products matching some of the words follow, marked partial.
+ */
+function productSearch(data, query) {
+  const { rows } = searchRows(data);
   const words = searchNorm(query).split(' ').filter(Boolean).map(wordAlts);
   if (!words.length) return [];
   const typed = words.flat().join(' ');
-  const has = (r, a) => a.length <= 3 && !/\d/.test(a) ? r.tokens.some(t => t === a || (t.startsWith(a) && !/^פרוז|^פרות|^פרוס|^פרוב/.test(t)) || t.replace(/^[והבלמכש]/, '') === a) : r.norm.includes(a);
-  const hits = searchIndex.rows.filter(r => words.every(alts => alts.some(a => has(r, a))));
   const stores = code => (data.items[code][1] || []).filter(v => v != null).length;
-  return hits
-    .map(r => ({ code: r.code, name: data.items[r.code][0], maker: r.maker, stores: stores(r.code), score: searchScore(r.tokens, r.norm, words, typed) }))
-    // Best match first; among equally good matches, the one sold in more of your stores, then the shorter name.
-    .sort((a, b) => (b.score - a.score) || (b.stores - a.stores) || (a.name.length - b.name.length));
+  const full = [], some = [];
+  for (const r of rows) {
+    const alias = aliasTokens(r.code);
+    let found = 0, tagOnly = 0, byAlias = 0;
+    for (const alts of words) {
+      if (inName(r, alts)) found++;
+      else if (inAlias(alias, alts)) { found++; byAlias++; }
+      else if (inTags(r, alts)) { found++; tagOnly++; }
+    }
+    if (!found) continue;
+    // A word found only in the tags counts a little, so names that say it outright still come first;
+    // your own words for a product count a lot.
+    const hit = { r, found, extra: tagOnly + byAlias * 4, byAlias };
+    (found === words.length ? full : some).push(hit);
+  }
+  const shape = (h, partial) => ({
+    code: h.r.code, name: data.items[h.r.code][0], maker: h.r.maker, stores: stores(h.r.code), partial,
+    yourWords: h.byAlias ? state.lookups[h.r.code].words.at(-1) : '',
+    score: searchScore(h.r.tokens, h.r.norm, words, typed) + h.extra + (partial ? h.found * 4 : 0)
+  });
+  // Best match first; among equally good matches, the one sold in more of your stores, then the shorter name.
+  const order = (a, b) => (b.score - a.score) || (b.stores - a.stores) || (a.name.length - b.name.length);
+  const out = full.map(h => shape(h, false)).sort(order);
+  if (out.length < 8 && words.length > 1) {
+    const need = Math.max(1, words.length - 2);
+    out.push(...some.filter(h => h.found >= need).map(h => shape(h, true)).sort(order).slice(0, 30));
+  }
+  return out;
 }
 
 // Product photos by barcode (a supermarket's studio photo, else Open Food Facts), loaded only for results on screen.
@@ -1089,6 +1147,25 @@ function openProductSearch({ onPick = null } = {}) {
   let root = null; // the sheet's body
   let lastWeighed = []; // sold-by-weight results on screen
   const SHOW = 40;
+  // What you searched in this sheet, so the product you end up opening can be found by those words next time.
+  const tried = [];
+  function noteQuery(q) {
+    q = searchNorm(q);
+    if (q.length < 2) return;
+    const last = tried.at(-1);
+    if (last && (q.startsWith(last) || last.startsWith(q))) tried[tried.length - 1] = q; // still typing or fixing it
+    else if (!tried.includes(q)) tried.push(q);
+    if (tried.length > 5) tried.shift();
+  }
+  /** "חגיגה ירוקה להקפצה" didn't find "ירקות מוקפאים מעורבים", but that's what you opened: remember those words for it. */
+  function rememberSearchWords(code) {
+    if (!data || !listRef) return;
+    const fresh = tried.filter(q => !productMatches(data, code, q) && !(state.lookups[code]?.words || []).includes(q));
+    if (!fresh.length) return;
+    const words = [...(state.lookups[code]?.words || []), ...fresh].slice(-8);
+    state.lookups[code] = { ...(state.lookups[code] || {}), words };
+    setDoc(doc(listRef, 'lookups', code), { words, name: data.items?.[code]?.[0] || '' }, { merge: true }).catch(() => {});
+  }
   const searchSheet = openSheet({
     title: onPick ? 'Add an option' : 'Find a product',
     full: true,
@@ -1107,6 +1184,7 @@ function openProductSearch({ onPick = null } = {}) {
           const row = e.target.closest('[data-code]');
           if (!row) return;
           inp.blur();
+          rememberSearchWords(row.dataset.code);
           if (onPick) { searchSheet.close(); onPick(row.dataset.code, data?.items?.[row.dataset.code]?.[0] || ''); return; }
           openPriceSheet(row.dataset.code, { fromSearch: true, onAdded: () => searchSheet.close() });
         };
@@ -1124,22 +1202,29 @@ function openProductSearch({ onPick = null } = {}) {
       return;
     }
     const hits = productSearch(data, query);
+    noteQuery(query);
     const wg = onPick ? [] : weighedSearch(data, query);
     lastWeighed = wg;
     if (!hits.length && !wg.length) {
       box.innerHTML = `<div class="empty" style="padding:30px 10px"><div class="big">🔍</div><h3>Nothing found</h3>Try fewer words, or the Hebrew name.</div>`;
       return;
     }
-    box.innerHTML = `${weighedResultsHTML(data, wg)}${wg.length && hits.length ? '<div class="group-title">Packaged</div>' : ''}${!hits.length ? '' : `<div class="form prices results">${hits.slice(0, SHOW).map(h => {
+    const fullHits = hits.filter(h => !h.partial), partHits = hits.filter(h => h.partial);
+    const rowHTML = h => {
       const best = withBestPrices(resultFromData(data, h.code)).filter(s => s.each != null).sort((a, b) => a.each - b.each)[0];
       const sub = best ? `${best.deal ? 'Best deal' : 'Cheapest'}: ${esc(best.label)} ${money(best.each)}${best.deal ? ' each' : ''} · in ${h.stores} of ${data.stores.length} stores` : '';
       return `<button class="price-row result" data-code="${esc(h.code)}">
           <span class="prod-img" data-img="${esc(h.code)}">🛒</span>
-          <div class="main"><div class="store">${esc(h.name)}${h.maker && !searchNorm(h.name).includes(searchNorm(h.maker)) ? ` <span class="maker">· ${esc(h.maker)}</span>` : ''}</div><div class="sub">${sub}</div></div>
+          <div class="main"><div class="store">${esc(h.name)}${h.maker && !searchNorm(h.name).includes(searchNorm(h.maker)) ? ` <span class="maker">· ${esc(h.maker)}</span>` : ''}</div>${h.yourWords ? `<div class="sub">You searched: <bdi>${esc(h.yourWords)}</bdi></div>` : ''}<div class="sub">${sub}</div></div>
           <span class="chev-r">${onPick ? '＋' : '›'}</span>
         </button>`;
-    }).join('')}</div>`}
-    <div class="footnote">${hits.length > SHOW ? `Showing ${SHOW} of ${hits.length} – add a word to narrow it down. ` : ''}Product photos from supermarket websites and Open Food Facts.</div>`;
+    };
+    const shown = fullHits.slice(0, SHOW);
+    box.innerHTML = `${weighedResultsHTML(data, wg)}${wg.length && hits.length ? '<div class="group-title">Packaged</div>' : ''}${!shown.length ? '' : `<div class="form prices results">${shown.map(rowHTML).join('')}</div>`}
+    ${partHits.length ? `<div class="group-title">${fullHits.length ? 'Also close' : 'No exact match – closest products'}</div>
+      <div class="form prices results">${partHits.map(rowHTML).join('')}</div>
+      <div class="footnote">Found it here? Tap it, and next time "<bdi>${esc(trim(query))}</bdi>" will find it first.</div>` : ''}
+    <div class="footnote">${fullHits.length > SHOW ? `Showing ${SHOW} of ${fullHits.length} – add a word to narrow it down. ` : ''}Product photos from supermarket websites and Open Food Facts.</div>`;
     // Load photos only for results you can see.
     const io = new IntersectionObserver(entries => entries.forEach(en => {
       if (!en.isIntersecting) return;
@@ -3807,13 +3892,15 @@ function inviteMessage() {
 // ---------------------------------------------------------------------------
 // Price alerts: products you keep looking up are watched; the morning price job sends a
 // notification about their sales and price drops (see prices/alerts.py in groceries-prices).
-//   lists/{id}/lookups/{barcode}   {name, count, lastDay, watch}  – watch: true = on, false = removed
+//   lists/{id}/lookups/{barcode}   {name, count, lastAt, watch, saved} – watch: true = watched for good
+//                                  (saved: true when it got there by lookups), false = removed
 //   lists/{id}/alertPhones/{id}    {token, uid, name}            – phones that get the alerts
 //   lists/{id}/alertState/main     {history: {barcode: {store: {day: price}}}} – written by the job
 //   list doc: alerts {after, sales, drops}
 // ---------------------------------------------------------------------------
 
-const ALERT_DEFAULTS = { after: 3, sales: true, drops: true };
+const ALERT_DEFAULTS = { after: 2, sales: true, drops: true };
+const LOOKUP_GAP = 60 * 60 * 1000;   // opens less than an hour apart count once
 const MESSAGING_URL = 'https://www.gstatic.com/firebasejs/11.0.2/firebase-messaging.js';
 let alertHistory = null;          // from alertState/main, loaded when a price sheet opens
 let alertHistoryAt = 0;
@@ -3836,22 +3923,38 @@ function listCodes() {
 function watchStatus(code) {
   const l = state.lookups?.[code];
   if (l?.watch === false) return 'removed';
-  if (l?.watch === true) return 'on';
+  if (l?.watch === true) return l.saved ? 'auto' : 'on';
   if ((l?.count || 0) >= alertSettings().after) return 'auto';
   if (listCodes().has(code)) return 'list';
   return '';
 }
 const isWatched = code => ['auto', 'on', 'list'].includes(watchStatus(code));
 
-/** Opening a product from search, scanning it or "Show all prices" counts once a day. */
+/** Opening a product from search, scanning it or "Show all prices" counts (opens within an hour count once).
+ *  Once a product reaches the "watch after" number it's saved for good (watch: true). */
 function countLookup(code, name) {
   if (!code || !listRef) return;
-  const today = localDay();
   const cur = state.lookups[code];
-  if (cur?.lastDay === today) return;
-  state.lookups[code] = { ...(cur || {}), name: name || cur?.name || '', count: (cur?.count || 0) + 1, lastDay: today };
-  setDoc(doc(listRef, 'lookups', code), { ...(name ? { name } : {}), count: increment(1), lastDay: today, updated: Timestamp.now() }, { merge: true })
-    .catch(() => {});
+  const now = Date.now();
+  if (cur?.lastAt && now - cur.lastAt < LOOKUP_GAP) return;
+  const count = (cur?.count || 0) + 1;
+  const save = cur?.watch == null && count >= alertSettings().after;
+  state.lookups[code] = { ...(cur || {}), name: name || cur?.name || '', count, lastAt: now, ...(save ? { watch: true, saved: true } : {}) };
+  setDoc(doc(listRef, 'lookups', code), {
+    ...(name ? { name } : {}), count: increment(1), lastAt: now, lastDay: localDay(), updated: Timestamp.now(),
+    ...(save ? { watch: true, saved: true } : {})
+  }, { merge: true }).catch(() => {});
+}
+
+/** Products that reached the number before saving existed (or before the number was lowered) get saved too. */
+function saveReachedLookups() {
+  const after = alertSettings().after;
+  for (const [code, l] of Object.entries(state.lookups || {})) {
+    if (l.watch == null && (l.count || 0) >= after) {
+      state.lookups[code] = { ...l, watch: true, saved: true };
+      setDoc(doc(listRef, 'lookups', code), { watch: true, saved: true }, { merge: true }).catch(() => {});
+    }
+  }
 }
 
 function setWatch(code, name, on) {
@@ -3873,11 +3976,11 @@ function watchRowHTML(code) {
   const times = `Looked up ${n} time${n === 1 ? '' : 's'}`;
   const on = isWatched(code);
   const sub = {
-    auto: `${times} · ${alertPhonesLabel()}`,
+    auto: `Saved after ${n} lookups · ${alertPhonesLabel()}`,
     on: `Turned on by you · ${alertPhonesLabel()}`,
-    list: `On your list · ${alertPhonesLabel()}`,
+    list: `On your list (until it's bought) · ${alertPhonesLabel()}`,
     removed: 'Stopped – won\'t be watched automatically',
-    '': `${times} · watched automatically at ${alertSettings().after}`
+    '': `${times} · saved automatically at ${alertSettings().after}`
   }[status];
   return `<div class="form watch-row" style="margin-top:10px">
     <button class="watch-btn" id="watchBtn" aria-pressed="${on}">
@@ -4004,6 +4107,12 @@ function openPriceAlerts() {
         const name = l.name || resultFromData(pricesData, code)?.name || findKnownByBarcode(code)?.name || code;
         return { code, name, status: watchStatus(code), count: l.count || 0 };
       }).sort((a, b) => (b.status === 'on') - (a.status === 'on') || b.count - a.count || a.name.localeCompare(b.name));
+      const saved = watched.filter(w => w.status !== 'list');
+      const onList = watched.filter(w => w.status === 'list');
+      const itemHTML = w => `
+          <div class="watch-item"><button class="main" data-open="${esc(w.code)}"><bdi>${esc(w.name)}</bdi>
+            <div class="sub">${w.status === 'on' ? '🔔 turned on by you' : w.status === 'list' ? 'on your list' : `looked up ${w.count}×`}</div></button>
+            <button class="remove" data-remove="${esc(w.code)}">Remove</button></div>`;
       const on = thisPhoneOn();
       body.innerHTML = `
         <div class="group-title">This phone</div>
@@ -4014,20 +4123,20 @@ function openPriceAlerts() {
 
         <div class="group-title">When to alert</div>
         <div class="form">
-          <div class="line"><span>Watch after</span>
-            <select id="paAfter">${[2, 3, 4, 5].map(n => `<option value="${n}" ${n === st.after ? 'selected' : ''}>${n} lookups</option>`).join('')}</select></div>
+          <div class="line"><span>Save after</span>
+            <select id="paAfter">${[1, 2, 3, 4, 5].map(n => `<option value="${n}" ${n === st.after ? 'selected' : ''}>${n} lookup${n === 1 ? '' : 's'}</option>`).join('')}</select></div>
           <button class="action toggle" id="paSales"><div class="main"><div>Sales</div><div class="sub">2 for…, 1+1, % off – cheaper than the shelf price</div></div><span class="switch ${st.sales ? 'on' : ''}"></span></button>
           <button class="action toggle" id="paDrops"><div class="main"><div>Price drops</div><div class="sub">At least 5% below the lowest price of the last 30 days</div></div><span class="switch ${st.drops ? 'on' : ''}"></span></button>
         </div>
         <div class="footnote">Checked every morning after the stores' prices arrive (about 10:30). At most one notification a day, and never the same sale twice.</div>
 
-        <div class="group-title">Watched products · ${watched.length}</div>
-        <div class="form">${watched.length ? watched.map(w => `
-          <div class="watch-item"><button class="main" data-open="${esc(w.code)}"><bdi>${esc(w.name)}</bdi>
-            <div class="sub">${w.status === 'on' ? '🔔 turned on by you' : w.status === 'list' ? 'on your list' : `looked up ${w.count}×`}</div></button>
-            <button class="remove" data-remove="${esc(w.code)}">Remove</button></div>`).join('')
-          : '<div class="hist-row sub">Nothing yet. Products you open from 🔍 search or scan 3 times show up here – or tap 🔔 on a product\'s prices.</div>'}</div>
-        <div class="footnote">Lookups from everyone in the household count. Removing a product stops it from being watched again automatically – turn it back on from its prices.</div>`;
+        <div class="group-title">Saved products · ${saved.length}</div>
+        <div class="form">${saved.length ? saved.map(itemHTML).join('')
+          : `<div class="hist-row sub">Nothing yet. A product you open from 🔍 search or scan ${st.after === 1 ? 'once' : st.after + ' times'} is saved here for good – or tap 🔔 on a product's prices.</div>`}</div>
+        <div class="footnote">Lookups from everyone in the household count, and saved products stay until you remove them. Removing one stops it from being saved again – turn it back on from its prices.</div>
+        ${onList.length ? `<div class="group-title">On your list now · ${onList.length}</div>
+        <div class="form">${onList.map(itemHTML).join('')}</div>
+        <div class="footnote">Watched while they're on the list. Look one up ${st.after === 1 ? 'once' : st.after + ' times'} (or tap 🔔) to keep it after it's bought.</div>` : ''}`;
 
       $('#paPhone', body).onclick = async () => {
         if (busy) return;
@@ -4041,6 +4150,7 @@ function openPriceAlerts() {
         state.household = { ...state.household, alerts };
         s.refresh();
         updateDoc(listRef, { alerts }).catch(() => {});
+        saveReachedLookups();
       };
       $('#paAfter', body).onchange = e => save({ ...st, after: +e.target.value });
       $('#paSales', body).onclick = () => save({ ...st, sales: !st.sales });
