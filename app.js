@@ -1139,7 +1139,7 @@ function pumpImages() {
 }
 
 /** 🔍 Search your stores' products by name, then see prices and add to the list – like scanning. */
-function openProductSearch({ onPick = null } = {}) {
+function openProductSearch({ onPick = null, title = '' } = {}) {
   if (!pricesUrl()) return openPricesNotSetUp();
   let query = '';
   let data = pricesData;
@@ -1167,7 +1167,7 @@ function openProductSearch({ onPick = null } = {}) {
     setDoc(doc(listRef, 'lookups', code), { words, name: data.items?.[code]?.[0] || '' }, { merge: true }).catch(() => {});
   }
   const searchSheet = openSheet({
-    title: onPick ? 'Add an option' : 'Find a product',
+    title: title || (onPick ? 'Add an option' : 'Find a product'),
     full: true,
     left: { label: onPick ? 'Cancel' : 'Close' },
     render(body) {
@@ -3001,6 +3001,9 @@ function refreshOpenSheet() {
 
 function openItemActions(item) {
   const fav = isFavorite(item.name);
+  // Price alerts: an item with a barcode (or "any of these" options) can be watched for good from here.
+  const codes = item.weighed ? [] : item.options?.length ? item.options.map(o => o.code).filter(Boolean) : item.barcode ? [item.barcode] : [];
+  const watching = codes.length > 0 && codes.every(c => state.lookups?.[c]?.watch === true);
   openSheet({
     title: item.name,
     left: { label: 'Cancel' },
@@ -3008,6 +3011,7 @@ function openItemActions(item) {
       body.innerHTML = `<div class="form">
         <button class="action" data-a="edit"><span class="ico">✏️</span>Edit</button>
         ${pricesUrl() ? `<button class="action" data-a="prices"><span class="ico">₪</span>Show all prices</button>` : ''}
+        ${codes.length && pricesUrl() ? `<button class="action" data-a="watch"><span class="ico">${watching ? '🔕' : '🔔'}</span>${watching ? 'Stop watching for deals' : codes.length > 1 ? `Watch all ${codes.length} options for deals` : 'Watch for deals'}</button>` : ''}
         <button class="action" data-a="fav"><span class="ico">${fav ? '☆' : '⭐'}</span>${fav ? 'Remove from favorites' : 'Add to favorites'}</button>
         <button class="action danger" data-a="delete"><span class="ico">🗑️</span>Delete</button>
       </div>`;
@@ -3018,6 +3022,12 @@ function openItemActions(item) {
         if (a === 'fav') toggleFavorite(item);
         if (a === 'edit') openEditor(item);
         if (a === 'prices') openItemPrices(item);
+        if (a === 'watch') {
+          const names = Object.fromEntries((item.options || []).map(o => [o.code, o.name]));
+          codes.forEach(c => setWatch(c, names[c] || (codes.length === 1 ? item.name : ''), !watching));
+          showNotice(watching ? `🔕 Stopped watching ${item.name}` : `🔔 Watching ${item.name} for deals – it stays watched after you buy it`);
+          setTimeout(hideNotice, 3500);
+        }
         if (a === 'delete') deleteItem(item);
       };
     }
@@ -4132,7 +4142,8 @@ function openPriceAlerts() {
 
         <div class="group-title">Saved products · ${saved.length}</div>
         <div class="form">${saved.length ? saved.map(itemHTML).join('')
-          : `<div class="hist-row sub">Nothing yet. A product you open from 🔍 search or scan ${st.after === 1 ? 'once' : st.after + ' times'} is saved here for good – or tap 🔔 on a product's prices.</div>`}</div>
+          : `<div class="hist-row sub">Nothing yet. A product you open from 🔍 search or scan ${st.after === 1 ? 'once' : st.after + ' times'} is saved here for good – or add one yourself.</div>`}
+          <button class="action" id="paAdd"><span class="ico">＋</span>Add a product</button></div>
         <div class="footnote">Lookups from everyone in the household count, and saved products stay until you remove them. Removing one stops it from being saved again – turn it back on from its prices.</div>
         ${onList.length ? `<div class="group-title">On your list now · ${onList.length}</div>
         <div class="form">${onList.map(itemHTML).join('')}</div>
@@ -4152,6 +4163,13 @@ function openPriceAlerts() {
         updateDoc(listRef, { alerts }).catch(() => {});
         saveReachedLookups();
       };
+      $('#paAdd', body).onclick = () => openProductSearch({ title: 'Watch a product', onPick: (code, name) => {
+        setWatch(code, name, true);
+        message = '';
+        s.refresh();
+        showNotice(`🔔 Watching ${name || code} for deals`);
+        setTimeout(hideNotice, 3000);
+      } });
       $('#paAfter', body).onchange = e => save({ ...st, after: +e.target.value });
       $('#paSales', body).onclick = () => save({ ...st, sales: !st.sales });
       $('#paDrops', body).onclick = () => save({ ...st, drops: !st.drops });
