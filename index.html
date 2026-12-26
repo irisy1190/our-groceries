@@ -310,6 +310,27 @@
   }
   .action.danger { color: var(--danger); }
 
+  /* Notifications page and the "new deals" banner */
+  .alert-banner { display: flex; align-items: center; margin: 2px 16px 8px; background: #1C1C1E; color: #fff; border-radius: 14px; }
+  .alert-banner[hidden] { display: none; }
+  .alert-banner .ab-main { flex: 1; display: flex; align-items: center; gap: 10px; padding: 11px 4px 11px 14px; color: #fff; font-size: 15px; text-align: left; }
+  .alert-banner .ab-see { margin-left: auto; color: #8FE0B9; font-weight: 650; }
+  .alert-banner .ab-x { color: #8e8e93; font-size: 16px; padding: 11px 14px; }
+  .count-badge { margin-left: auto; background: #0A7AFF; color: #fff; font-size: 12px; font-weight: 700; border-radius: 10px; padding: 1px 8px; }
+  .alert-card { margin-bottom: 10px; }
+  .alert-head { display: flex; align-items: center; gap: 8px; padding: 10px 14px 2px; font-size: 13px; color: var(--muted); }
+  .new-dot { width: 8px; height: 8px; border-radius: 4px; background: #0A7AFF; }
+  .alert-deal { width: 100%; display: flex; gap: 10px; align-items: flex-start; padding: 10px 14px; text-align: left; color: var(--text); border-top: 1px solid var(--line); }
+  .alert-head + .alert-deal { border-top: 0; }
+  .alert-deal .main { flex: 1; min-width: 0; }
+  .alert-deal .chev-r { align-self: center; }
+  .ad-ico { font-size: 16px; line-height: 1.4; }
+  .ad-kind { font-size: 12px; font-weight: 700; }
+  .ad-kind.sale { color: #b44708; } .ad-kind.drop { color: var(--accent); }
+  .ad-name { font-weight: 600; font-size: 15px; line-height: 1.25; }
+  .ad-line { font-size: 13.5px; color: var(--muted); margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .alert-card:not(.new) .ad-name, .alert-card:not(.new) .ad-line { opacity: 0.8; }
+
   /* Price alerts: the 🔔 row, switches, 30-day bars, watched list */
   .watch-btn, .action.toggle { width: 100%; display: flex; align-items: center; gap: 12px; padding: 11px 14px; text-align: left; font-size: 16px; color: var(--text); }
   .watch-btn .main, .action.toggle .main { flex: 1; min-width: 0; }
@@ -626,6 +647,7 @@
         <span class="act-text"><span id="clearLabel">Clear bought</span></span>
       </button>
     </div>
+    <div class="alert-banner" id="alertBanner" hidden></div>
     <div class="store-chips" id="storeChips" hidden></div>
   </header>
 
@@ -633,7 +655,7 @@
 
   <main id="list"><div class="loading">Loading…</div></main>
 
-  <script type="module" src="app.js?v=52"></script>
+  <script type="module" src="app.js?v=53"></script>
   <script>
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));

@@ -110,6 +110,7 @@ const state = {
   undoStack: [],     // every change you made this session, newest last
   lookups: {},       // price alerts: { barcode: {name, count, lastAt, watch, saved} }
   alertPhones: {},   // price alerts: phones that get them { id: {token, uid, name} }
+  alertLog: [],      // price alerts sent, newest first: [{id, sent, title, deals: [{code, name, kind, store, line}]}]
   storeFilter: null, // '' = All, a store's label, or '__none' (not planned); null = not read yet
   showHiddenInFilter: false,
   newCategory: FALLBACK,
@@ -299,7 +300,7 @@ function resetState() {
   Object.assign(state, {
     household: null, ready: false, items: [], custom: [], order: [], styles: {},
     known: {}, knownLoaded: false, history: [], undoStack: [],
-    itemOrder: {}, lookups: {}, alertPhones: {}
+    itemOrder: {}, lookups: {}, alertPhones: {}, alertLog: []
   });
   alertHistory = null; alertHistoryAt = 0;
   photoCache.clear();
@@ -344,12 +345,20 @@ function start(id) {
     state.alertPhones = phones;
     refreshOpenSheet();
   }, () => {}));
+  unsubscribers.push(onSnapshot(collection(listRef, 'alertLog'), snap => {
+    state.alertLog = snap.docs.map(d => ({ id: d.id, ...d.data() }))
+      .filter(a => typeof a.sent === 'string')
+      .sort((a, b) => b.sent.localeCompare(a.sent));
+    renderAlertBanner();
+    refreshOpenSheet();
+  }, () => {}));
   setTimeout(refreshPhoneToken, 5000);
   // Opened from a price alert: show that product's prices.
-  const fromAlert = new URLSearchParams(location.search).get('prices');
-  if (fromAlert) {
+  const params = new URLSearchParams(location.search);
+  if (params.get('prices') || params.get('alerts')) {
+    const from = location.search;
     history.replaceState(null, '', location.pathname);
-    setTimeout(() => openFromNotification('?prices=' + encodeURIComponent(fromAlert)), 400);
+    setTimeout(() => openFromNotification(from), 400);
   }
 
   // Things said to Siri arrive here (from the shortcut's add link) and become items.
@@ -3339,7 +3348,9 @@ function openMenu() {
     title: 'More',
     left: { label: 'Close' },
     render(body, sheet) {
+      const unread = unreadAlerts().length;
       body.innerHTML = `<div class="form">
+        <button class="action" data-a="alerts"><span class="ico">🔔</span>Notifications${unread ? `<span class="count-badge">${unread}</span>` : ''}</button>
         <button class="action" data-a="household"><span class="ico">🏠</span>Household & invite</button>
         <button class="action" data-a="share"><span class="ico">📤</span>Share list as text</button>
       </div>`;
@@ -3348,6 +3359,7 @@ function openMenu() {
         if (!a) return;
         sheet.close();
         if (a === 'household') openHouseholdSettings();
+        if (a === 'alerts') openNotifications();
         if (a === 'share') shareList();
         if (a === 'cats') openCategories();
       };
@@ -4091,9 +4103,11 @@ async function refreshPhoneToken() {
 
 /** Notification taps: "?prices=CODE" when the app opens, or a message from the service worker when it's already open. */
 function openFromNotification(url) {
-  let code = '';
-  try { code = new URL(url, location.href).searchParams.get('prices') || ''; } catch {}
+  let params = null;
+  try { params = new URL(url, location.href).searchParams; } catch { return; }
+  const code = params.get('prices') || '';
   if (code && /^[\w-]{3,40}$/.test(code)) openPriceSheet(code);
+  else if (params.get('alerts')) openNotifications();
 }
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.addEventListener('message', e => {
@@ -4183,6 +4197,76 @@ function openPriceAlerts() {
   });
   sheet.live = true;
   if (!pricesData) loadPrices().then(() => sheet.refresh());
+}
+
+// ---------- Notifications page: every price alert of the last 30 days, in full ----------
+// "New" is per phone (localStorage), since the page is shared by the household.
+
+const seenKey = () => `alertsSeen:${householdId}`;
+const bannerKey = () => `alertsBannerHidden:${householdId}`;
+const readLocal = k => { try { return localStorage.getItem(k) || ''; } catch { return ''; } };
+const writeLocal = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
+const unreadAlerts = () => { const seen = readLocal(seenKey()); return (state.alertLog || []).filter(a => a.sent > seen); };
+
+function renderAlertBanner() {
+  const el = $('#alertBanner');
+  if (!el) return;
+  const unread = unreadAlerts();
+  const hiddenUpTo = readLocal(bannerKey());
+  if (!unread.length || unread[0].sent <= hiddenUpTo) { el.hidden = true; return; }
+  const deals = unread.reduce((n, a) => n + (a.deals?.length || 0), 0);
+  el.innerHTML = `<button class="ab-main" id="abOpen"><span>🔔</span><span><b>${deals} new deal${deals === 1 ? '' : 's'}</b> on products you watch</span><span class="ab-see">See</span></button>
+    <button class="ab-x" id="abHide" aria-label="Hide">✕</button>`;
+  el.hidden = false;
+  $('#abOpen', el).onclick = () => openNotifications();
+  $('#abHide', el).onclick = () => { writeLocal(bannerKey(), unread[0].sent); el.hidden = true; };
+}
+
+function alertDayLabel(iso) {
+  const d = new Date(iso);
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const day = new Date(d); day.setHours(0, 0, 0, 0);
+  const diff = Math.round((today - day) / 86400000);
+  if (diff === 0) return 'Today';
+  if (diff === 1) return 'Yesterday';
+  if (diff < 7) return day.toLocaleDateString('en-GB', { weekday: 'long' });
+  return day.toLocaleDateString('en-GB', { day: 'numeric', month: 'long' });
+}
+
+function openNotifications() {
+  const seenBefore = readLocal(seenKey());
+  const sheet = openSheet({
+    title: 'Notifications',
+    left: { label: 'Close' },
+    render(body) {
+      const log = state.alertLog || [];
+      if (!log.length) {
+        body.innerHTML = `<div class="footnote" style="margin-top:24px">No price alerts yet. When a product you watch goes on sale or gets cheaper, it shows up here.</div>`;
+        return;
+      }
+      let lastDay = '';
+      body.innerHTML = log.map(a => {
+        const day = alertDayLabel(a.sent);
+        const head = day !== lastDay ? `<div class="group-title">${esc(day)}</div>` : '';
+        lastDay = day;
+        const time = new Date(a.sent).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+        const deals = a.deals || [];
+        return `${head}<div class="form alert-card ${a.sent > seenBefore ? 'new' : ''}">
+          <div class="alert-head">${a.sent > seenBefore ? '<span class="new-dot"></span>' : ''}${esc(time)} · ${deals.length} deal${deals.length === 1 ? '' : 's'}</div>
+          ${deals.map(d => `<button class="alert-deal" data-code="${esc(d.code || '')}">
+            <span class="ad-ico">${d.kind === 'Sale' ? '🏷' : '📉'}</span>
+            <div class="main"><div class="ad-kind ${d.kind === 'Sale' ? 'sale' : 'drop'}">${esc(d.kind || '')}</div>
+              <div class="ad-name"><bdi>${esc(d.name || '')}</bdi></div><div class="ad-line">${esc(d.line || '')}</div></div>
+            <span class="chev-r">›</span></button>`).join('')}
+        </div>`;
+      }).join('') + `<div class="footnote">Alerts are kept for 30 days.</div>`;
+      body.querySelectorAll('[data-code]').forEach(b => b.onclick = () => b.dataset.code && openPriceSheet(b.dataset.code));
+    }
+  });
+  sheet.live = true;
+  // Opening the page counts as seeing everything on it.
+  if (state.alertLog?.[0]) writeLocal(seenKey(), state.alertLog[0].sent);
+  renderAlertBanner();
 }
 
 function openHouseholdSettings() {
